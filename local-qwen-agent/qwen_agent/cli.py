@@ -89,7 +89,6 @@ async def run_interactive(settings: Settings, *, workspace_access: bool = False)
             else:
                 print()
             continue
-        logging.info("[user] %s", prompt)
         stream_state: dict[str, str | None] = {"channel": None}
         try:
             await agent.ask(
@@ -118,7 +117,7 @@ def main() -> None:
     print("It will only make file changes when you ask it to change something.")
     print("For Python code, it can locate named functions or methods in a specific file before reading them.")
     try:
-        response = input("Allow workspace access for this session? [y/N]: ").strip().lower()
+        response = input("Allow workspace access for this session? [Y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         response = ""
     workspace_access = response in {"y", "yes"}
