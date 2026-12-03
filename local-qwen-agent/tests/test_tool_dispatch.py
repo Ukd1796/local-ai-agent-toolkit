@@ -42,8 +42,17 @@ class FakeOllama:
         self.task_updates = iter(task_updates or [])
         self.calls = []
         self.state_calls = []
+        self.evaluation_calls = []
+        self.evaluation_answer = None
 
     async def chat(self, messages, tools=None, *, think=True, format=None):
+        if isinstance(format, dict) and messages[0].get("content", "").startswith("You are a cautious claim evaluator"):
+            self.evaluation_calls.append({"messages": messages, "format": format})
+            evaluation_input = json.loads(messages[-1]["content"])
+            return SimpleNamespace(message=SimpleNamespace(content=json.dumps({
+                "grounded_answer": self.evaluation_answer or evaluation_input["draft"],
+                "claims": [{"claim": evaluation_input["draft"], "status": "insufficient_evidence", "evidence_ids": [], "reason": "Test evaluator."}],
+            })))
         self.state_calls.append({"messages": messages, "tools": tools, "think": think, "format": format})
         state_message = next(message for message in messages if message.get("content", "").startswith("Persistent Task State"))
         prior_state = json.loads(state_message["content"].split("\n", 1)[1])
@@ -215,6 +224,24 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ollama.calls), 2)
         self.assertIn("The code uses self.history", result.answer)
         self.assertTrue(result.answer.endswith("Inspected source: qwen_agent/agent.py:L75-L98"))
+
+    async def test_workspace_answer_is_sent_to_claim_evaluator_with_source_text(self):
+        ollama = FakeOllama([
+            response(tool_calls=[tool_call("read_file", {
+                "path": "qwen_agent/agent.py", "start_line": 75, "end_line": 98,
+            })]),
+            response("Draft: the code never trims history."),
+        ])
+        ollama.evaluation_answer = "The excerpt shows history is updated and an older turn is removed."
+        agent = Agent(settings(), WorkspaceFakeDispatcher(), ollama)
+
+        result = await agent.ask("How does the agent that we have in place store the historical conversation?")
+
+        evaluation = json.loads(ollama.evaluation_calls[-1]["messages"][-1]["content"])
+        self.assertIn("self.history", evaluation["evidence"][0]["text"])
+        self.assertEqual(result.answer.split("\n\nInspected source:")[0], ollama.evaluation_answer)
+        self.assertEqual(result.evidence[0]["content"], "self.history = []\nself.history.append(messages)\nself.history.pop(0)")
+        self.assertEqual(result.claim_evaluations[0]["status"], "insufficient_evidence")
 
     async def test_initial_task_state_is_separate_and_sent_to_ollama(self):
         ollama = FakeOllama([response("I will build it.")], task_updates=[{

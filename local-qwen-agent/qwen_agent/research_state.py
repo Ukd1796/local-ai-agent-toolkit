@@ -10,14 +10,14 @@ from typing import Any
 @dataclass
 class ResearchState:
     question: str = ""
-    sources: list[dict[str, str]] = field(default_factory=list)
-    claims: list[dict[str, str]] = field(default_factory=list)
+    candidate_sources: list[dict[str, str]] = field(default_factory=list)
+    candidate_snippets: list[dict[str, str]] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     sufficient: bool = False
 
 
 class ResearchStateManager:
-    """Record only source metadata and snippets returned by completed searches."""
+    """Record search candidates without presenting them as verified evidence."""
 
     def __init__(self) -> None:
         self.state = ResearchState()
@@ -27,8 +27,8 @@ class ResearchStateManager:
 
     def record_search(self, question: str, result: str) -> None:
         if question != self.state.question:
-            self.state.sources.clear()
-            self.state.claims.clear()
+            self.state.candidate_sources.clear()
+            self.state.candidate_snippets.clear()
         self.state.question = question
         try:
             payload: Any = json.loads(result)
@@ -39,18 +39,18 @@ class ResearchStateManager:
             if not isinstance(item, dict) or not item.get("url"):
                 continue
             source = {key: str(item.get(key) or "") for key in ("title", "url")}
-            if source not in self.state.sources:
-                self.state.sources.append(source)
+            if source not in self.state.candidate_sources:
+                self.state.candidate_sources.append(source)
             snippet = str(item.get("snippet") or "").strip()
-            claim = {"text": snippet, "source": source["url"]}
-            if snippet and claim not in self.state.claims:
-                self.state.claims.append(claim)
-        self.state.sufficient = bool(self.state.sources)
-        self.state.gaps = [] if self.state.sufficient else ["No usable sources have been verified yet."]
+            candidate = {"text": snippet, "source": source["url"]}
+            if snippet and candidate not in self.state.candidate_snippets:
+                self.state.candidate_snippets.append(candidate)
+        self.state.sufficient = False
+        self.state.gaps = ["Search results are candidates; source content has not been fetched and evaluated."]
 
     def state_message(self) -> dict[str, str]:
         return {
             "role": "system",
-            "content": "Research Evidence State (verified tool-returned evidence; separate from task state and history):\n"
+            "content": "Research Evidence State (candidate search results; not yet verified; separate from task state and history):\n"
             + json.dumps(asdict(self.state), ensure_ascii=False),
         }
