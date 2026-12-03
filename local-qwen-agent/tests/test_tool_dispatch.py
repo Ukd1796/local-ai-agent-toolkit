@@ -201,6 +201,25 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["total_lines"], len(source_lines))
         self.assertIn("self.history", result["content"])
 
+    async def test_find_function_or_method_supports_exact_regex_and_close_name(self):
+        dispatcher = ToolDispatcher(settings(), workspace_access=True)
+        exact = json.loads(await dispatcher.dispatch("find_function_or_method", {
+            "path": "qwen_agent/agent.py", "name": "_tool_evidence",
+        }))
+        regex = json.loads(await dispatcher.dispatch("find_function_or_method", {
+            "path": "qwen_agent/agent.py", "name": "^(_tool_evidence|_evaluate_workspace_answer)$",
+        }))
+        close = json.loads(await dispatcher.dispatch("find_function_or_method", {
+            "path": "qwen_agent/agent.py", "name": "_tool_evidnce",
+        }))
+
+        self.assertEqual(exact["matches"][0]["match_type"], "exact")
+        self.assertEqual({item["name"] for item in regex["matches"]}, {"_tool_evidence", "_evaluate_workspace_answer"})
+        self.assertFalse(regex["suggestions"])
+        self.assertEqual(close["matches"], [])
+        self.assertEqual(close["suggestions"][0]["name"], "_tool_evidence")
+        self.assertEqual(close["suggestions"][0]["match_type"], "suggestion")
+
     async def test_workspace_answer_fails_closed_without_workspace_access(self):
         ollama = FakeOllama([response("The agent stores this in self._history.")])
         agent = Agent(settings(), FakeDispatcher(), ollama)

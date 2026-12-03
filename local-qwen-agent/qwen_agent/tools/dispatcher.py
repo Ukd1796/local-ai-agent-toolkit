@@ -235,14 +235,16 @@ class ToolDispatcher:
             name="find_function_or_method",
             description=(
                 "For coding tasks, use this FIRST when the user names a Python function or method and a specific file. "
-                "Finds exact function/method definitions in that one file and returns their kind, enclosing class/scope, "
-                "line range, and signature. Then call read_file on the same path, using the returned line as "
-                "start_line and returned end_line as end_line, to inspect that implementation. "
-                "This tool does not search other files or edit code."
+                "Searches function/method names in that one file by exact name, Python regular expression, or close-name "
+                "similarity. Exact and regex hits are in matches; typo/near-name candidates are in suggestions and are "
+                "not confirmed matches. Results include kind, enclosing class/scope, line range, and signature. "
+                "Then call read_file on the same path, using a selected result's line as start_line and end_line as "
+                "end_line, to inspect that implementation. If suggestions are returned, choose the best one from the "
+                "user's context and inspect it before explaining. This tool does not search other files or edit code."
             ),
             parameters={"type": "object", "properties": {
                 "path": {"type": "string", "description": "Specific Python file path relative to the workspace root"},
-                "name": {"type": "string", "description": "Exact function or method name, without parentheses"},
+                "name": {"type": "string", "description": "Function/method name, regex, or likely misspelling; omit parentheses"},
             }, "required": ["path", "name"]},
             handler=self.filesystem.find_function_or_method,
             workspace_only=True,

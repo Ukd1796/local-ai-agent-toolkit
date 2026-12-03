@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import fnmatch
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -136,11 +138,11 @@ class WorkspaceFiles:
         }
 
     def find_function_or_method(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Locate Python function/method definitions by exact name in one specified file."""
+        """Find exact, regex-matched, or similarly named definitions in one Python file."""
         relative = str(arguments.get("path", ""))
         name = str(arguments.get("name", "")).strip()
-        if not name or not name.isidentifier():
-            raise ValueError("name must be a valid Python function or method name")
+        if not name or len(name) > 200:
+            raise ValueError("name must contain between 1 and 200 characters")
         path = self._resolve(relative)
         if path.suffix != ".py":
             raise ValueError("find_function_or_method currently supports Python (.py) files")
@@ -150,7 +152,7 @@ class WorkspaceFiles:
         except SyntaxError as exc:
             raise ValueError(f"Could not parse Python file: {exc}") from exc
 
-        matches: list[dict[str, Any]] = []
+        definitions: list[dict[str, Any]] = []
 
         def visit(node: ast.AST, scope: tuple[str, ...] = (), in_class: bool = False) -> None:
             for child in ast.iter_child_nodes(node):
@@ -160,24 +162,64 @@ class WorkspaceFiles:
                     child_scope = (*scope, child.name)
                     child_in_class = True
                 elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if child.name == name:
-                        start_line = min(
-                            [child.lineno, *(decorator.lineno for decorator in child.decorator_list)]
-                        )
-                        matches.append({
-                            "kind": "method" if in_class else "function",
-                            "name": child.name,
-                            "scope": ".".join(scope) or None,
-                            "line": start_line,
-                            "end_line": child.end_lineno,
-                            "signature": source.splitlines()[child.lineno - 1].strip(),
-                        })
+                    start_line = min(
+                        [child.lineno, *(decorator.lineno for decorator in child.decorator_list)]
+                    )
+                    definitions.append({
+                        "kind": "method" if in_class else "function",
+                        "name": child.name,
+                        "scope": ".".join(scope) or None,
+                        "line": start_line,
+                        "end_line": child.end_lineno,
+                        "signature": source.splitlines()[child.lineno - 1].strip(),
+                    })
                     child_scope = (*scope, child.name)
                     child_in_class = False
                 visit(child, child_scope, child_in_class)
 
         visit(tree)
-        return {"path": Path(relative).as_posix(), "name": name, "matches": matches}
+        exact = [item | {"match_type": "exact", "score": 1.0} for item in definitions if item["name"] == name]
+        if exact:
+            return {"path": Path(relative).as_posix(), "name": name, "matches": exact, "suggestions": []}
+
+        regex_chars = re.compile(r"[.*+?^${}()|[\]\\]")
+        is_regex = bool(regex_chars.search(name))
+        regex_matches: list[dict[str, Any]] = []
+        if is_regex:
+            try:
+                pattern = re.compile(name)
+            except re.error as exc:
+                raise ValueError(f"Invalid function-name regex: {exc}") from exc
+            regex_matches = [
+                item | {"match_type": "regex", "score": 1.0}
+                for item in definitions if pattern.search(item["name"])
+            ]
+        if regex_matches:
+            return {"path": Path(relative).as_posix(), "name": name, "matches": regex_matches, "suggestions": []}
+
+        # For a misspelled literal or a regex with no hits, return nearby names as
+        # suggestions. Alternatives in a regex are scored independently.
+        fuzzy_queries = [name]
+        if is_regex:
+            fuzzy_queries = [
+                re.sub(r"\\(.)", r"\1", part).strip("^$")
+                for part in name.split("|")
+            ]
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for item in definitions:
+            score = max(
+                (difflib.SequenceMatcher(None, query.casefold(), item["name"].casefold()).ratio()
+                 for query in fuzzy_queries if query),
+                default=0.0,
+            )
+            if score >= 0.45:
+                scored.append((score, item))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"], pair[1]["line"]))
+        suggestions = [
+            item | {"match_type": "suggestion", "score": round(score, 3)}
+            for score, item in scored[:5]
+        ]
+        return {"path": Path(relative).as_posix(), "name": name, "matches": [], "suggestions": suggestions}
 
     def search_files(self, arguments: dict[str, Any]) -> dict[str, Any]:
         query = str(arguments.get("query", ""))
