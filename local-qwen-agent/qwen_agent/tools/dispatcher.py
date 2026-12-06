@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..config import Settings
 from .filesystem import WorkspaceFiles
+from .interface import ToolDefinition
 from .tavily_api import RECENCY_TO_TIME_RANGE, search_tavily
 
 
@@ -263,11 +264,7 @@ class ToolDispatcher:
         if not name or name in self._tools:
             raise ValueError(f"Tool name is empty or already registered: {name!r}")
         self._tools[name] = {
-            "definition": {"type": "function", "function": {
-                "name": name,
-                "description": description,
-                "parameters": parameters,
-            }},
+            "tool_definition": ToolDefinition(name, description, parameters),
             "handler": handler,
             "workspace_only": workspace_only,
         }
@@ -279,8 +276,25 @@ class ToolDispatcher:
             if self.workspace_access or not tool["workspace_only"]
         )
 
+    def list_tools(self) -> list[ToolDefinition]:
+        """Return provider-neutral definitions for tools available this session."""
+        return [self._tools[name]["tool_definition"] for name in self.tools]
+
+    def tool_definitions(self) -> list[ToolDefinition]:
+        """Alias for the provider-neutral tool catalogue."""
+        return self.list_tools()
+
     def ollama_tool_definitions(self) -> list[dict[str, Any]]:
-        return [self._tools[name]["definition"] for name in self.tools]
+        """Format the catalogue for older Ollama-specific callers."""
+        return [self._ollama_definition(tool) for tool in self.list_tools()]
+
+    @staticmethod
+    def _ollama_definition(tool: ToolDefinition) -> dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        }}
 
     def workspace_inventory(self) -> dict[str, Any] | None:
         if not self.workspace_access:

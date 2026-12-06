@@ -23,31 +23,33 @@ The agent does not provide a shell or arbitrary command execution tool.
 
 ```mermaid
 flowchart TD
-    U[User prompt] --> A[Agent.ask]
-    A --> T[Task state update]
-    A --> C[Ollama chat with tool definitions]
-    C -->|tool call| D[ToolDispatcher]
-    D --> W[Workspace tools]
-    D --> R[Tavily search, calculator, or clock]
-    W --> E[Tool evidence trace]
-    R --> S[Candidate research state or tool result]
-    E --> C
-    C -->|draft answer| F[Agent._finish_turn]
-    F -->|read_file source available| V[Structured claim evaluator]
-    V --> F
-    F --> O[TurnResult and CLI output]
+    U[CLI and user] --> A[Agent policy and state]
+    A --> X[Runtime]
+    X --> M[ModelClient interface]
+    M --> O[LocalOllama adapter]
+    X --> T[ToolInterface]
+    T --> B[Built-in ToolDispatcher]
+    T -. future adapter .-> MCP[MCP tool provider]
+    B --> W[Workspace tools]
+    B --> R[Tavily, calculator, clock]
+    X --> TR[RunTrace]
+    A --> S[Task and research state]
+    X --> A
+    A -->|workspace source available| V[Structured claim evaluator]
+    V --> A
+    A --> Z[TurnResult and CLI output]
 ```
 
 ### Request lifecycle
 
-1. `TaskStateManager` asks the configured model for a structured update to the current objective, subtask, constraints, and status. This state is held in memory.
-2. The agent prepares the system prompt, task state, recent conversation, and—when granted—fresh workspace inventory.
-3. Ollama streams a response. The response can contain text, a `Thinking:` channel, or tool calls.
-4. `ToolDispatcher` checks tool access and routes each call to its handler. Tool responses are bounded before being sent back to the model. Oversized file responses remain valid JSON and are marked with `content_truncated`.
-5. Workspace requests require a successful source read before a substantive answer can be finalized. Search matches help locate relevant lines; they are not treated as proof of surrounding behavior. If the model tries to answer after searching but before reading, the agent asks it to continue inspection.
-6. When a successful `read_file` result exists, `_finish_turn` invokes a structured claim-evaluation call against the source text. The evaluator returns a revised answer and per-claim statuses. The answer includes the inspected path and line range, and the returned `TurnResult` includes tool results, evidence, and claim evaluations.
+1. `Agent` updates task state, determines whether workspace evidence is required, and prepares the conversation context and completion policy.
+2. `Runtime` owns the bounded model/tool cycle. It sends provider-neutral tool definitions from `ToolInterface` through `ModelClient`, processes model responses, dispatches calls, and applies completion gates.
+3. The built-in `ToolDispatcher` implements `ToolInterface`. `LocalOllama` implements `ModelClient` and converts generic tool definitions into Ollama's request schema.
+4. Runtime emits ordered model and tool events into a typed `RunTrace`. Tool arguments that may contain file contents or edit text are redacted in the trace. The trace is returned in `TurnResult` and can be serialized with `RunTrace.to_dict()`.
+5. Workspace requests require a successful source read before a substantive answer can be finalized. Search matches help locate relevant lines; they are not treated as proof of surrounding behavior. If the model tries to answer after searching but before reading, Runtime applies the agent's completion gate and asks it to continue inspection.
+6. When a successful `read_file` result exists, `Agent._finish_turn` invokes a structured claim-evaluation call against the source text. The evaluator returns a revised answer and per-claim statuses. The answer includes the inspected path and line range, and `TurnResult` includes tool results, evidence, claim evaluations, and the run trace.
 
-The claim evaluator uses the same configured Ollama model as the assistant. It is another model judgment, not a deterministic proof checker. Its output can be wrong even when it follows the requested schema.
+The current task-state updater, answer generation, and claim evaluator use the same configured model. The `ModelClient` interface creates a seam for other adapters; role-specific model selection is not configured yet. The claim evaluator is another model judgment, not a deterministic proof checker. Its output can be wrong even when it follows the requested schema.
 
 ## Requirements
 
@@ -165,13 +167,18 @@ The evaluator produces `supported`, `contradicted`, or `insufficient_evidence` s
 
 ```text
 qwen_agent/
-  agent.py                 Conversation/tool loop and workspace claim review
+  agent.py                 Assistant policy, session state, and workspace claim review
+  runtime.py               Model/tool execution loop and bounded result handling
+  models/                  Provider-neutral model contract and adapters
+    interface.py           ModelClient protocol and ModelError
+    ollama.py               LocalOllama adapter
+  trace.py                 Typed RunTrace events and serialization
   task_state.py            Structured in-memory task-state updates
   research_state.py        Candidate web-search state
-  ollama_client.py         Async Ollama client wrapper
   config.py                Environment-backed settings
   tools/
-    dispatcher.py          Tool registration and routing
+    interface.py            Shared ToolInterface and ToolDefinition contract
+    dispatcher.py          Built-in tool registration and routing
     filesystem.py          Workspace-scoped file operations
     tavily_api.py          Direct Tavily Search API client
 examples/                   Examples and live smoke check

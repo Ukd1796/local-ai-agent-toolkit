@@ -10,7 +10,7 @@ from ollama import ResponseError
 
 from .agent import Agent
 from .config import Settings, load_settings
-from .ollama_client import LocalOllama
+from .models import LocalOllama
 from .tools import ToolDispatcher
 
 

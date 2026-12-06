@@ -9,8 +9,10 @@ from types import SimpleNamespace
 
 from qwen_agent.agent import Agent
 from qwen_agent.config import AGENT_DIR, Settings
+from qwen_agent.models import LocalOllama, ModelClient
+from qwen_agent.runtime import Runtime
 from qwen_agent.task_state import TASK_STATE_SCHEMA
-from qwen_agent.tools import ToolDispatcher
+from qwen_agent.tools import ToolDefinition, ToolDispatcher, ToolInterface
 
 
 def response(content: str = "", tool_calls=(), thinking: str = "") -> SimpleNamespace:
@@ -45,6 +47,10 @@ class FakeOllama:
         self.evaluation_calls = []
         self.evaluation_answer = None
 
+    @property
+    def model_name(self):
+        return "fake-model"
+
     async def chat(self, messages, tools=None, *, think=True, format=None):
         if isinstance(format, dict) and messages[0].get("content", "").startswith("You are a cautious claim evaluator"):
             self.evaluation_calls.append({"messages": messages, "format": format})
@@ -65,9 +71,7 @@ class FakeOllama:
                 "decision": "start" if starting else "continue",
                 "objective_update": user_message if starting else "",
                 "current_subtask": user_message,
-                "constraints_added": [],
-                "constraints_removed": [],
-                "status": "active",
+                "constraints": [],
                 "confidence": 0.95,
             }
         return SimpleNamespace(message=SimpleNamespace(content=json.dumps(update)))
@@ -108,6 +112,16 @@ class FakeDispatcher:
             }},
         ]
 
+    def list_tools(self):
+        return [
+            ToolDefinition(
+                item["function"]["name"],
+                item["function"]["description"],
+                item["function"]["parameters"],
+            )
+            for item in self.ollama_tool_definitions()
+        ]
+
     async def dispatch(self, name, arguments):
         self.calls.append((name, arguments))
         return json.dumps({"tool": name, "arguments": arguments, "result": "ok"})
@@ -140,6 +154,16 @@ class WorkspaceFakeDispatcher(FakeDispatcher):
                 }, "required": ["query"]},
             },
         }]
+
+    def list_tools(self):
+        return [
+            ToolDefinition(
+                item["function"]["name"],
+                item["function"]["description"],
+                item["function"]["parameters"],
+            )
+            for item in self.ollama_tool_definitions()
+        ]
 
     async def dispatch(self, name, arguments):
         self.calls.append((name, arguments))
@@ -314,18 +338,67 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         agent = Agent(replace(settings(), max_tool_result_chars=500), FakeDispatcher(), FakeOllama([]))
         raw = json.dumps({"path": "large.py", "content": "x" * 2000})
 
-        bounded = agent._tool_result_for_model(raw)
+        bounded = agent.runtime._tool_result_for_model(raw)
         payload = json.loads(bounded)
 
         self.assertLessEqual(len(bounded), 500)
         self.assertTrue(payload["content_truncated"])
         self.assertIn("content truncated", payload["content"])
 
+    async def test_model_tool_runtime_emits_serializable_execution_trace(self):
+        model = FakeOllama([
+            response(tool_calls=[tool_call("calculator", {"expression": "6 * 7"})]),
+            response("The result is 42."),
+        ])
+        agent = Agent(settings(), FakeDispatcher(), model)
+
+        result = await agent.ask("What is 6 times 7?")
+
+        self.assertIsInstance(model, ModelClient)
+        self.assertIsNotNone(result.trace)
+        kinds = [event.kind.value for event in result.trace.events]
+        self.assertEqual(kinds[0], "run_started")
+        self.assertIn("model_request", kinds)
+        self.assertIn("model_response", kinds)
+        self.assertIn("tool_call", kinds)
+        self.assertIn("tool_result", kinds)
+        self.assertEqual(kinds[-1], "run_finished")
+        self.assertEqual(result.trace.events[-1].data["status"], "completed")
+        self.assertEqual(result.trace.to_dict()["model_name"], "fake-model")
+        json.dumps(result.trace.to_dict())
+        redacted = Runtime._trace_safe_value("arguments", {
+            "path": "notes.txt", "content": "private text",
+        })
+        self.assertEqual(redacted["path"], "notes.txt")
+        self.assertTrue(redacted["content"]["redacted"])
+
+    async def test_builtin_dispatcher_implements_shared_tool_interface(self):
+        dispatcher = ToolDispatcher(settings(), workspace_access=True)
+
+        self.assertIsInstance(dispatcher, ToolInterface)
+        self.assertIn("read_file", dispatcher.tools)
+        self.assertEqual(dispatcher.list_tools()[0].name, "web_search")
+        self.assertEqual(dispatcher.ollama_tool_definitions()[0]["function"]["name"], "web_search")
+
+    async def test_ollama_adapter_formats_provider_neutral_tools(self):
+        definition = ToolDefinition(
+            "lookup", "Look up a record.",
+            {"type": "object", "properties": {"key": {"type": "string"}}},
+        )
+
+        self.assertEqual(LocalOllama._format_tools([definition]), [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up a record.",
+                "parameters": {"type": "object", "properties": {"key": {"type": "string"}}},
+            },
+        }])
+
     async def test_initial_task_state_is_separate_and_sent_to_ollama(self):
         ollama = FakeOllama([response("I will build it.")], task_updates=[{
             "decision": "start", "objective_update": "Build a parser.",
-            "current_subtask": "Build a parser.", "constraints_added": ["Do not add dependencies."],
-            "constraints_removed": [], "status": "active", "confidence": 0.95,
+            "current_subtask": "Build a parser.", "constraints": ["Do not add dependencies."], "confidence": 0.95,
         }])
         agent = Agent(settings(), FakeDispatcher(), ollama)
 
@@ -334,14 +407,13 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         state = self.task_state_from_call(ollama.calls[0])
         self.assertEqual(state["objective"], "Build a parser.")
         self.assertEqual(state["current_subtask"], state["objective"])
-        self.assertEqual(state["status"], "active")
         self.assertEqual(state["constraints"], ["Do not add dependencies."])
         self.assertFalse(any("Persistent Task State" in str(message) for turn in agent.history for message in turn))
 
     async def test_follow_up_preserves_objective_and_updates_subtask(self):
         ollama = FakeOllama([response("Starting."), response("Validation added.")], task_updates=[
-            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
-            {"decision": "continue", "objective_update": "", "current_subtask": "Now add input validation.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
+            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints": [], "confidence": 0.95},
+            {"decision": "continue", "objective_update": "", "current_subtask": "Now add input validation.", "constraints": [], "confidence": 0.95},
         ])
         agent = Agent(settings(), FakeDispatcher(), ollama)
 
@@ -352,11 +424,33 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["objective"], "Build a parser.")
         self.assertEqual(state["current_subtask"], "Now add input validation.")
 
+    async def test_complete_constraint_list_preserves_and_revokes_constraints(self):
+        constraint = "Do not add dependencies."
+        ollama = FakeOllama([response("Starting."), response("Continuing."), response("Updated.")], task_updates=[
+            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints": [constraint], "confidence": 0.95},
+            {"decision": "continue", "objective_update": "", "current_subtask": "Add input validation.", "constraints": [constraint], "confidence": 0.95},
+            {"decision": "continue", "objective_update": "", "current_subtask": "Dependencies are now allowed.", "constraints": [], "confidence": 0.95},
+        ])
+        agent = Agent(settings(), FakeDispatcher(), ollama)
+
+        await agent.ask("Build a parser. Do not add dependencies.")
+        await agent.ask("Add input validation.")
+        await agent.ask("You can add dependencies now.")
+
+        state = self.task_state_from_call(ollama.calls[-1])
+        self.assertEqual(state["constraints"], [constraint])
+        self.assertEqual(agent.task_state_manager.state.constraints, [])
+        self.assertNotIn("status", state)
+        self.assertEqual(
+            set(TASK_STATE_SCHEMA["properties"]),
+            {"decision", "objective_update", "current_subtask", "constraints", "confidence"},
+        )
+
     async def test_task_state_survives_history_trimming(self):
         ollama = FakeOllama([response("One."), response("Two."), response("Three.")], task_updates=[
-            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
-            {"decision": "continue", "objective_update": "", "current_subtask": "Add validation.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
-            {"decision": "continue", "objective_update": "", "current_subtask": "Add error messages.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
+            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints": [], "confidence": 0.95},
+            {"decision": "continue", "objective_update": "", "current_subtask": "Add validation.", "constraints": [], "confidence": 0.95},
+            {"decision": "continue", "objective_update": "", "current_subtask": "Add error messages.", "constraints": [], "confidence": 0.95},
         ])
         agent = Agent(replace(settings(), max_history_turns=1), FakeDispatcher(), ollama)
 
@@ -371,8 +465,8 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_task_change_replaces_objective(self):
         ollama = FakeOllama([response("Starting."), response("CLI started.")], task_updates=[
-            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
-            {"decision": "change", "objective_update": "Build a CLI instead.", "current_subtask": "Build a CLI instead.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
+            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints": [], "confidence": 0.95},
+            {"decision": "change", "objective_update": "Build a CLI instead.", "current_subtask": "Build a CLI instead.", "constraints": [], "confidence": 0.95},
         ])
         agent = Agent(settings(), FakeDispatcher(), ollama)
 
@@ -385,8 +479,8 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uncertain_update_preserves_existing_task_state(self):
         ollama = FakeOllama([response("Starting."), response("Continuing." )], task_updates=[
-            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.95},
-            {"decision": "uncertain", "objective_update": "Replace it with a CLI.", "current_subtask": "Unclear follow-up.", "constraints_added": [], "constraints_removed": [], "status": "active", "confidence": 0.45},
+            {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints": [], "confidence": 0.95},
+            {"decision": "uncertain", "objective_update": "Replace it with a CLI.", "current_subtask": "Unclear follow-up.", "constraints": [], "confidence": 0.45},
         ])
         agent = Agent(settings(), FakeDispatcher(), ollama)
 
@@ -416,7 +510,7 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.called_tools, ["web_search", "calculator"])
         self.assertEqual([name for name, _ in dispatcher.calls], ["web_search", "calculator"])
-        self.assertIn("Search the web", json.dumps(ollama.calls[0]["tools"]))
+        self.assertIn("Search the web", " ".join(tool.description for tool in ollama.calls[0]["tools"]))
         self.assertTrue(all(
             any(message.get("content", "").startswith("Persistent Task State") for message in call["messages"])
             for call in ollama.calls
