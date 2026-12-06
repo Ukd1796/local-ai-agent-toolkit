@@ -130,10 +130,23 @@ class WorkspaceFakeDispatcher(FakeDispatcher):
                     "end_line": {"type": "integer"},
                 }, "required": ["path"]},
             },
+        }, {
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "description": "Search workspace source.",
+                "parameters": {"type": "object", "properties": {
+                    "query": {"type": "string"},
+                }, "required": ["query"]},
+            },
         }]
 
     async def dispatch(self, name, arguments):
         self.calls.append((name, arguments))
+        if name == "search_files":
+            return json.dumps({"query": arguments.get("query", ""), "matches": [{
+                "path": "qwen_agent/agent.py", "line": 90, "text": "self.history.append(messages)",
+            }], "truncated": False})
         if name == "read_file":
             return json.dumps({
                 "path": arguments["path"],
@@ -201,6 +214,19 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["total_lines"], len(source_lines))
         self.assertIn("self.history", result["content"])
 
+    async def test_full_file_evidence_gets_normalized_line_range(self):
+        evidence = Agent._tool_evidence("read_file", {"path": "example.py"}, json.dumps({
+            "path": "example.py", "content": "first()\nsecond()\n",
+        }))
+
+        self.assertTrue(evidence["success"])
+        self.assertEqual((evidence["start_line"], evidence["end_line"]), (1, 2))
+
+        empty = Agent._tool_evidence("read_file", {"path": "example.py"}, json.dumps({
+            "path": "example.py", "content": "",
+        }))
+        self.assertFalse(empty["success"])
+
     async def test_find_function_or_method_supports_exact_regex_and_close_name(self):
         dispatcher = ToolDispatcher(settings(), workspace_access=True)
         exact = json.loads(await dispatcher.dispatch("find_function_or_method", {
@@ -261,6 +287,39 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.answer.split("\n\nInspected source:")[0], ollama.evaluation_answer)
         self.assertEqual(result.evidence[0]["content"], "self.history = []\nself.history.append(messages)\nself.history.pop(0)")
         self.assertEqual(result.claim_evaluations[0]["status"], "insufficient_evidence")
+
+    async def test_search_locator_is_followed_by_read_before_workspace_answer(self):
+        ollama = FakeOllama([
+            response(tool_calls=[tool_call("search_files", {"query": "self.history"})]),
+            response("I found the reference and can answer now."),
+            response(tool_calls=[tool_call("read_file", {
+                "path": "qwen_agent/agent.py", "start_line": 88, "end_line": 94,
+            })]),
+            response("The method appends each turn to history."),
+        ])
+        agent = Agent(settings(), WorkspaceFakeDispatcher(), ollama)
+
+        result = await agent.ask("Where is self.history updated in agent.py?")
+
+        self.assertEqual([name for name, _ in agent.dispatcher.calls], ["search_files", "read_file"])
+        self.assertEqual(result.evidence[0]["matches"][0]["text"], "self.history.append(messages)")
+        self.assertTrue(result.evidence[1]["content"])
+        retry_messages = ollama.calls[2]["messages"]
+        self.assertTrue(any(
+            "search_files returned candidate locations" in message.get("content", "")
+            for message in retry_messages
+        ))
+
+    async def test_large_tool_response_is_truncated_as_valid_json(self):
+        agent = Agent(replace(settings(), max_tool_result_chars=500), FakeDispatcher(), FakeOllama([]))
+        raw = json.dumps({"path": "large.py", "content": "x" * 2000})
+
+        bounded = agent._tool_result_for_model(raw)
+        payload = json.loads(bounded)
+
+        self.assertLessEqual(len(bounded), 500)
+        self.assertTrue(payload["content_truncated"])
+        self.assertIn("content truncated", payload["content"])
 
     async def test_initial_task_state_is_separate_and_sent_to_ollama(self):
         ollama = FakeOllama([response("I will build it.")], task_updates=[{
