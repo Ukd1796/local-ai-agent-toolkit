@@ -2,12 +2,14 @@
 
 A local Ollama agent with a model-directed tool dispatcher. Qwen chooses tools from their descriptions, the harness invokes them, then streams the tool results back to the model. It includes Tavily search, current time, calculator, and project-scoped file tools.
 
+See [INSTRUCTIONS.md](INSTRUCTIONS.md) for the architecture, setup details, tool boundaries, evidence flow, limitations, and open-source release notes.
+
 ```text
 local-qwen-agent/
 ├── qwen_agent/       # agent, CLI, config, Ollama client, and tools/
 ├── examples/         # direct Tavily example, research examples, smoke check
 ├── tests/            # dispatcher and agent tests
-├── .env              # local credentials and settings
+├── .env.example      # configuration template; create a local .env from this file
 └── pyproject.toml
 ```
 
