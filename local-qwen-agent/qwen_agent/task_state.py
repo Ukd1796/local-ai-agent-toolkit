@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 from .models import ModelClient, ModelError
-from .trace import RunTrace, TraceEventKind
+from .trace import RunTrace
 
 
 logger = logging.getLogger("local-qwen-agent")
@@ -101,8 +101,7 @@ class TaskStateManager:
         messages.append({"role": "user", "content": user_message})
         started = time.perf_counter()
         if trace:
-            trace.emit(
-                TraceEventKind.MODEL_REQUEST,
+            trace.model_request(
                 stage="task_state",
                 message_count=len(messages),
                 context_chars=sum(len(message["content"]) for message in messages),
@@ -113,8 +112,7 @@ class TaskStateManager:
             response = await self.model.chat(messages, think=False, format=TASK_STATE_SCHEMA)
         except ModelError as exc:
             if trace:
-                trace.emit(
-                    TraceEventKind.MODEL_RESPONSE,
+                trace.model_response(
                     stage="task_state",
                     error_type=type(exc).__name__,
                     elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
@@ -128,8 +126,7 @@ class TaskStateManager:
         except (json.JSONDecodeError, TypeError, ValueError, KeyError) as exc:
             logger.debug("[TASK] Invalid state update: %s", exc)
             if trace:
-                trace.emit(
-                    TraceEventKind.MODEL_RESPONSE,
+                trace.model_response(
                     stage="task_state",
                     error_type=type(exc).__name__,
                     content_chars=len(content),
@@ -137,8 +134,7 @@ class TaskStateManager:
                 )
             raise TaskStateUpdateError(TASK_STATE_ERROR_MESSAGE) from exc
         if trace:
-            trace.emit(
-                TraceEventKind.MODEL_RESPONSE,
+            trace.model_response(
                 stage="task_state",
                 content_chars=len(content),
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 2),

@@ -2,7 +2,7 @@
 
 This document describes the current design, setup, and operating limits of the Local Qwen Agent. It is written for users and contributors evaluating the project as an open-source codebase.
 
-> **Project status:** prototype. Workspace claim checking is model-assisted and has not been established as a correctness guarantee. Web search results are not fetched and claim-checked against their original pages.
+> **Project status:** prototype. Workspace claims are generated from model prompts and tool results; no independent claim evaluator currently checks them. Web search result pages are not fetched.
 
 ## What it does
 
@@ -15,7 +15,7 @@ Available capabilities include:
 - Arithmetic through a restricted calculator.
 - Optional workspace listing, file reading, literal search, function lookup, file creation, and focused edits.
 - In-memory conversation history and compact task state during a session.
-- A structured, model-based claim review for answers that have successfully read workspace source.
+- A typed execution trace containing model/tool events and extracted workspace evidence.
 
 The agent does not provide a shell or arbitrary command execution tool.
 
@@ -35,8 +35,6 @@ flowchart TD
     X --> TR[RunTrace]
     A --> S[Task and research state]
     X --> A
-    A -->|workspace source available| V[Structured claim evaluator]
-    V --> A
     A --> Z[TurnResult and CLI output]
 ```
 
@@ -45,13 +43,14 @@ flowchart TD
 1. `Agent` updates task state, classifies workspace-specific requests, and prepares the conversation context.
 2. `Runtime` owns the bounded model/tool cycle. It sends provider-neutral tool definitions from `ToolInterface` through `ModelClient`, processes model responses, and dispatches calls.
 3. The built-in `ToolDispatcher` implements `ToolInterface`. `LocalOllama` implements `ModelClient` and converts generic tool definitions into Ollama's request schema.
-4. Runtime emits ordered model and tool events into a typed `RunTrace`. Tool arguments that may contain file contents or edit text are redacted in the trace. The trace is returned in `TurnResult` and can be serialized with `RunTrace.to_dict()`.
-5. For workspace requests, the prompt guides the model to inspect source files; search matches help locate relevant lines but are not treated as proof of surrounding behavior. A successful source read enables claim evaluation, but there is no runtime gate that forces a read before the model answers.
-6. When a successful `read_file` result exists, `Agent._finish_turn` invokes a structured claim-evaluation call against the source text. The evaluator returns a revised answer and per-claim statuses. The answer includes the inspected path and line range, and `TurnResult` includes tool results, evidence, claim evaluations, and the run trace.
+4. `RunTrace` records model requests and responses, dispatched tool calls and results, workspace inventory, and extracted evidence. Tool-call events record the arguments passed to each tool with sensitive fields redacted. Evidence events use stable IDs; file text, search matches, and inventory paths are stored in the trace. `TurnResult` returns the trace, which can be serialized with `RunTrace.to_dict()`.
+5. For workspace requests, the prompt guides the model to inspect source files; search matches help locate relevant lines but are not treated as proof of surrounding behavior. A successful source read is recorded in the trace and cited in the answer, but no claim evaluator currently checks the answer against it.
 
-The current task-state updater, answer generation, and claim evaluator use the same configured model. The `ModelClient` interface creates a seam for other adapters; role-specific model selection is not configured yet. The claim evaluator is another model judgment, not a deterministic proof checker. Its output can be wrong even when it follows the requested schema.
+The task-state updater and answer generation use the same configured model. The `ModelClient` interface creates a seam for other adapters; role-specific model selection is not configured yet.
 
 Task state currently stores the objective, current subtask, and full active constraint list. It has no `status` field because the runtime does not act on one yet. A useful future status example would make `blocked` trigger a clarification request and `completed` stop tool execution; add those behaviors together with runtime tests before reintroducing status.
+
+Candidate web-search sources and snippets are kept in a small research ledger scoped to the active task objective. Searches accumulate across differently worded follow-ups; changing the task objective clears the old candidates. These remain unverified snippets until their source pages are fetched and evaluated.
 
 ## Requirements
 
@@ -152,24 +151,22 @@ Workspace path checks reject absolute paths, `..`, symlinks, excluded dependency
 - The agent keeps conversation, task, and research state in process memory. `/reset` clears it; the state is not persisted by the agent across restarts.
 - `write_file` and `edit_file` can change files under the workspace root. The agent is instructed to use them only for explicit change requests; review any proposed file changes.
 
-## Evidence and answer checking
+## Evidence and trace
 
 The agent distinguishes between a result that helps locate evidence and text that can support a claim:
 
 - `list_files` provides paths only.
 - `search_files` provides matching lines as locators; the agent should read relevant source before explaining behavior.
-- `read_file` provides the source text used by the workspace claim evaluator.
+- `read_file` provides source text, which is stored in a `tool_evidence` trace event.
 - `web_search` provides candidate snippets and source metadata only. A snippet is not treated as a page that has been fetched and verified.
 
-For workspace answers, the agent retains the full `read_file` result in its evidence trace for claim evaluation. The copy sent to the conversational model may be shortened to `MAX_TOOL_RESULT_CHARS`; when that happens, the JSON includes `content_truncated: true` and the prompt directs the model to read a narrower line range. The evaluator receives the full returned source text, subject to the file-size limit.
-
-The evaluator produces `supported`, `contradicted`, or `insufficient_evidence` statuses and a grounded answer. This is intended as a guardrail against unsupported workspace claims, not a guarantee of correctness, security review, or test validation. The interactive CLI currently prints the final answer, not the full `TurnResult` or claim-evaluation records.
+The trace keeps the full `read_file` result while the copy sent back to the conversational model may be shortened to `MAX_TOOL_RESULT_CHARS`. When shortened, the JSON includes `content_truncated: true` and the prompt directs the model to read a narrower line range. The interactive CLI currently prints the final answer, not the serialized trace.
 
 ## Project layout
 
 ```text
 qwen_agent/
-  agent.py                 Assistant policy, session state, and workspace claim review
+  agent.py                 Assistant policy and session orchestration
   runtime.py               Model/tool execution loop and bounded result handling
   models/                  Provider-neutral model contract and adapters
     interface.py           ModelClient protocol and ModelError
@@ -195,7 +192,7 @@ Run the automated tests from this directory:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-The tests use fake model and dispatcher implementations for deterministic agent-flow checks. They do not measure real-model claim-evaluation accuracy. The live smoke check exercises Ollama and Tavily and makes network requests:
+The tests use fake model and dispatcher implementations for deterministic agent-flow checks. They do not measure answer grounding accuracy. The live smoke check exercises Ollama and Tavily and makes network requests:
 
 ```bash
 .venv/bin/python -m examples.smoke_test
@@ -205,9 +202,9 @@ Direct Tavily examples are available in `examples/tavily_example.py` and `exampl
 
 ## Current limitations and release notes
 
-- Workspace claim evaluation is model-based and needs live-model evaluation against representative examples before reliability claims are made.
-- Web search results are not fetched, so web claims do not pass through the workspace claim evaluator.
-- The CLI does not present claim statuses or a browsable evidence report to the user.
+- Answers are not automatically checked against the evidence captured in the trace.
+- Web search results are not fetched, so snippets remain candidate sources.
+- The CLI does not present a browsable evidence report to the user.
 - No license file is currently included. Choose and add a license before publishing if you want to define how others may use, modify, or redistribute the project.
 - Review repository contents, credentials, dependency choices, and supported platforms before making a public release. `.env` is ignored locally, but contributors should still verify what is staged before pushing.
 

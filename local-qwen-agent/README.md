@@ -68,7 +68,7 @@ The filesystem tools skip dependency/build folders, reject symlinks and paths ou
 
 Qwen is instructed to inspect relevant files before making edits and to edit only when the user asks for a change. The dispatcher passes tool names, descriptions, and argument schemas to Ollama, then routes selected calls. To add a tool, register it with `ToolDispatcher.register_tool(...)`.
 
-Search results are tracked as candidate sources and snippets; they are not marked sufficient or verified by search alone. For workspace answers, search matches provide path, line, and matched text as locators; the agent must read relevant source before answering. Tool results are bounded as valid JSON and indicate when file content was truncated. A separate structured claim evaluator checks the draft against the full text returned by `read_file`, then returns a grounded answer with evidence IDs. Web source fetching and claim evaluation are not implemented yet.
+Search results are tracked as candidate sources and snippets; they are not marked sufficient or verified by search alone. For workspace answers, search matches provide path, line, and matched text as locators; the agent is prompted to read relevant source before answering. Tool results are bounded as valid JSON and indicate when file content was truncated. The execution trace stores tool arguments (with sensitive fields redacted), workspace evidence, and model/tool events. There is currently no automated claim evaluator, and web source pages are not fetched.
 
 ## Examples and checks
 

@@ -12,7 +12,7 @@ from typing import Any, Callable
 from .config import Settings
 from .models import ModelClient, ModelError
 from .tools.interface import ToolInterface
-from .trace import RunTrace, TraceEventKind
+from .trace import RunTrace
 
 
 logger = logging.getLogger("local-qwen-agent")
@@ -29,8 +29,6 @@ class RuntimeResult:
 class Runtime:
     """Execute model responses and tool calls until a final answer is ready."""
 
-    _SENSITIVE_ARGUMENTS = {"content", "old_text", "new_text", "api_key", "token", "authorization"}
-
     def __init__(
         self,
         settings: Settings,
@@ -42,27 +40,6 @@ class Runtime:
         self.model = model
         self.tools = tools
         self.on_context = on_context
-
-    @classmethod
-    def _trace_safe_value(cls, key: str, value: Any) -> Any:
-        if key.casefold() in cls._SENSITIVE_ARGUMENTS:
-            return {"redacted": True, "chars": len(value) if isinstance(value, str) else None}
-        if isinstance(value, dict):
-            return {str(child_key): cls._trace_safe_value(str(child_key), child_value)
-                    for child_key, child_value in value.items()}
-        if isinstance(value, list):
-            return [cls._trace_safe_value("", item) for item in value]
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        return str(value)
-
-    @staticmethod
-    def _tool_succeeded(result: str) -> bool:
-        try:
-            payload = json.loads(result)
-        except (TypeError, json.JSONDecodeError):
-            return False
-        return isinstance(payload, dict) and "error" not in payload
 
     @staticmethod
     def _assistant_tool_message(content: str, tool_calls: list[Any]) -> dict[str, Any]:
@@ -141,8 +118,7 @@ class Runtime:
         prompt_eval_count: int | None = None
         if self.on_context:
             self.on_context(copy.deepcopy(messages), copy.deepcopy(tools), current_user_index, None)
-        trace.emit(
-            TraceEventKind.MODEL_REQUEST,
+        trace.model_request(
             stage="answer_generation",
             message_count=len(messages),
             tool_names=[item.name for item in (tools or [])],
@@ -169,8 +145,7 @@ class Runtime:
             raise RuntimeError(f"Model chat failed ({self.model.model_name}): {exc}") from exc
         answer_part = "".join(content_parts)
         call_names = [self._tool_call_parts(call)[0] for call in tool_calls]
-        trace.emit(
-            TraceEventKind.MODEL_RESPONSE,
+        trace.model_response(
             stage="answer_generation",
             content_chars=len(answer_part),
             tool_calls=call_names,
@@ -211,24 +186,15 @@ class Runtime:
             current_turn.append(messages[-1])
             for tool_call in tool_calls:
                 name, arguments = self._tool_call_parts(tool_call)
-                trace.emit(
-                    TraceEventKind.TOOL_CALL,
-                    tool=name,
-                    arguments=self._trace_safe_value("arguments", arguments),
-                )
+                trace.record_tool_call(name, arguments)
                 if on_event:
                     on_event("tool_start", name)
                 result = await self.tools.dispatch(name, arguments)
                 called_tools.append(name)
                 tool_results.append(result)
+                trace.record_tool_result(name, result)
                 if on_tool_result:
                     on_tool_result(name, arguments, result)
-                trace.emit(
-                    TraceEventKind.TOOL_RESULT,
-                    tool=name,
-                    success=self._tool_succeeded(result),
-                    result_chars=len(result),
-                )
                 tool_message = {
                     "role": "tool",
                     "tool_name": name,
