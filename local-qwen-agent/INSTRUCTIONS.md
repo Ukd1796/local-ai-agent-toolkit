@@ -42,14 +42,16 @@ flowchart TD
 
 ### Request lifecycle
 
-1. `Agent` updates task state, determines whether workspace evidence is required, and prepares the conversation context and completion policy.
-2. `Runtime` owns the bounded model/tool cycle. It sends provider-neutral tool definitions from `ToolInterface` through `ModelClient`, processes model responses, dispatches calls, and applies completion gates.
+1. `Agent` updates task state, classifies workspace-specific requests, and prepares the conversation context.
+2. `Runtime` owns the bounded model/tool cycle. It sends provider-neutral tool definitions from `ToolInterface` through `ModelClient`, processes model responses, and dispatches calls.
 3. The built-in `ToolDispatcher` implements `ToolInterface`. `LocalOllama` implements `ModelClient` and converts generic tool definitions into Ollama's request schema.
 4. Runtime emits ordered model and tool events into a typed `RunTrace`. Tool arguments that may contain file contents or edit text are redacted in the trace. The trace is returned in `TurnResult` and can be serialized with `RunTrace.to_dict()`.
-5. Workspace requests require a successful source read before a substantive answer can be finalized. Search matches help locate relevant lines; they are not treated as proof of surrounding behavior. If the model tries to answer after searching but before reading, Runtime applies the agent's completion gate and asks it to continue inspection.
+5. For workspace requests, the prompt guides the model to inspect source files; search matches help locate relevant lines but are not treated as proof of surrounding behavior. A successful source read enables claim evaluation, but there is no runtime gate that forces a read before the model answers.
 6. When a successful `read_file` result exists, `Agent._finish_turn` invokes a structured claim-evaluation call against the source text. The evaluator returns a revised answer and per-claim statuses. The answer includes the inspected path and line range, and `TurnResult` includes tool results, evidence, claim evaluations, and the run trace.
 
 The current task-state updater, answer generation, and claim evaluator use the same configured model. The `ModelClient` interface creates a seam for other adapters; role-specific model selection is not configured yet. The claim evaluator is another model judgment, not a deterministic proof checker. Its output can be wrong even when it follows the requested schema.
+
+Task state currently stores the objective, current subtask, and full active constraint list. It has no `status` field because the runtime does not act on one yet. A useful future status example would make `blocked` trigger a clarification request and `completed` stop tool execution; add those behaviors together with runtime tests before reintroducing status.
 
 ## Requirements
 

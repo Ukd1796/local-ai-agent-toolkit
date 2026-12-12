@@ -15,6 +15,11 @@ from .trace import RunTrace, TraceEventKind
 logger = logging.getLogger("local-qwen-agent")
 
 CONFIDENCE_THRESHOLD = 0.7
+TASK_STATE_ERROR_MESSAGE = "I couldn't update the conversation state because an error occurred. Please try again."
+
+
+class TaskStateUpdateError(RuntimeError):
+    """The task-state model call failed or returned an unusable update."""
 
 TASK_STATE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -114,9 +119,23 @@ class TaskStateManager:
                     error_type=type(exc).__name__,
                     elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
                 )
-            raise RuntimeError(f"Ollama task-state update failed: {exc}") from exc
+            raise TaskStateUpdateError("Task-state model request failed.") from exc
 
         content = getattr(getattr(response, "message", None), "content", "") or ""
+        try:
+            update = json.loads(content)
+            self._apply_update(update, user_message)
+        except (json.JSONDecodeError, TypeError, ValueError, KeyError) as exc:
+            logger.debug("[TASK] Invalid state update: %s", exc)
+            if trace:
+                trace.emit(
+                    TraceEventKind.MODEL_RESPONSE,
+                    stage="task_state",
+                    error_type=type(exc).__name__,
+                    content_chars=len(content),
+                    elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
+                )
+            raise TaskStateUpdateError(TASK_STATE_ERROR_MESSAGE) from exc
         if trace:
             trace.emit(
                 TraceEventKind.MODEL_RESPONSE,
@@ -124,12 +143,6 @@ class TaskStateManager:
                 content_chars=len(content),
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
             )
-        try:
-            update = json.loads(content)
-            self._apply_update(update, user_message)
-        except (json.JSONDecodeError, TypeError, ValueError, KeyError) as exc:
-            logger.debug("[TASK] Ignoring invalid state update: %s", exc)
-            self._initialize_if_missing(user_message)
         return self.state  # type: ignore[return-value]
 
     def _apply_update(self, update: Any, user_message: str) -> None:
@@ -153,7 +166,7 @@ class TaskStateManager:
                     constraints=constraints,
                 )
             else:
-                self._initialize_if_missing(user_message)
+                raise ValueError("first task-state update must confidently start an objective")
             return
 
         if decision == "uncertain" or confidence < CONFIDENCE_THRESHOLD:
@@ -162,7 +175,7 @@ class TaskStateManager:
         if decision == "change":
             objective = str(update.get("objective_update", "")).strip()
             if not objective:
-                return
+                raise ValueError("task change must include a new objective")
             self.state = TaskState(
                 objective=objective,
                 current_subtask=subtask or user_message,
@@ -181,7 +194,3 @@ class TaskStateManager:
         if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
             raise TypeError("constraint updates must be lists of strings")
         return [item.strip() for item in value if item.strip()]
-
-    def _initialize_if_missing(self, user_message: str) -> None:
-        if self.state is None:
-            self.state = TaskState(objective=user_message.strip(), current_subtask=user_message.strip())

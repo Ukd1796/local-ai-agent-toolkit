@@ -19,16 +19,6 @@ logger = logging.getLogger("local-qwen-agent")
 
 
 @dataclass
-class CompletionGate:
-    """Optional condition the runtime must satisfy before accepting a draft."""
-
-    satisfied: Callable[[], bool]
-    retry_instruction: Callable[[], str]
-    failure_answer: str
-    max_retries: int = 1
-
-
-@dataclass
 class RuntimeResult:
     answer: str
     trace: RunTrace
@@ -200,7 +190,6 @@ class Runtime:
         current_user_index: int,
         on_event: Callable[[str, str], None] | None = None,
         emit_content: bool = True,
-        completion_gate: CompletionGate | None = None,
         on_tool_result: Callable[[str, Any, str], None] | None = None,
     ) -> RuntimeResult:
         """Run the bounded model/tool cycle and return its final draft and trace."""
@@ -208,8 +197,6 @@ class Runtime:
         tool_results: list[str] = []
         tool_definitions = self.tools.list_tools()
         tool_iterations = 0
-        completion_retries = 0
-
         while tool_iterations < self.settings.max_tool_iterations:
             content, tool_calls = await self._stream_chat(
                 trace, messages, tool_definitions, on_event, current_user_index,
@@ -217,12 +204,6 @@ class Runtime:
             )
             if not tool_calls:
                 answer = content.strip() or "Qwen returned an empty response. Please try again."
-                if completion_gate and not completion_gate.satisfied():
-                    if completion_retries < completion_gate.max_retries:
-                        completion_retries += 1
-                        messages.append({"role": "system", "content": completion_gate.retry_instruction()})
-                        continue
-                    answer = completion_gate.failure_answer
                 return RuntimeResult(answer, trace, called_tools, tool_results)
 
             tool_iterations += 1
@@ -258,9 +239,6 @@ class Runtime:
                 logger.info("[TOOL] %s completed", name)
                 if on_event:
                     on_event("tool_end", name)
-
-        if completion_gate and not completion_gate.satisfied():
-            return RuntimeResult(completion_gate.failure_answer, trace, called_tools, tool_results)
 
         final_instruction = {
             "role": "user",

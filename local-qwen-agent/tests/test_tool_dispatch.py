@@ -39,7 +39,7 @@ def settings() -> Settings:
 
 
 class FakeOllama:
-    def __init__(self, answers: list[SimpleNamespace], task_updates: list[dict] | None = None) -> None:
+    def __init__(self, answers: list[SimpleNamespace], task_updates: list[dict | str] | None = None) -> None:
         self.answers = iter(answers)
         self.task_updates = iter(task_updates or [])
         self.calls = []
@@ -74,7 +74,8 @@ class FakeOllama:
                 "constraints": [],
                 "confidence": 0.95,
             }
-        return SimpleNamespace(message=SimpleNamespace(content=json.dumps(update)))
+        content = update if isinstance(update, str) else json.dumps(update)
+        return SimpleNamespace(message=SimpleNamespace(content=content))
 
     async def stream_chat(self, messages, tools=None, *, think=True):
         self.calls.append({"messages": messages, "tools": tools, "think": think})
@@ -191,14 +192,12 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         return json.loads(message["content"].split("\n", 1)[1])
 
-    async def test_workspace_answer_requires_read_and_adds_inspected_source(self):
-        bad_draft = "The code stores turns in self._history and never trims them."
+    async def test_workspace_answer_with_read_is_evaluated_and_adds_inspected_source(self):
         grounded_answer = "The agent stores turns in self.history, appends each turn, and removes the oldest when needed."
         ollama = FakeOllama([
-            response(bad_draft, thinking="I should inspect the source before answering."),
             response(tool_calls=[tool_call("read_file", {
                 "path": "qwen_agent/agent.py", "start_line": 75, "end_line": 98,
-            })]),
+            })], thinking="I should inspect the source before answering."),
             response(grounded_answer),
         ])
         dispatcher = WorkspaceFakeDispatcher()
@@ -215,7 +214,6 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([name for name, _ in dispatcher.calls], ["read_file"])
         self.assertEqual(result.evidence[0]["source"], "qwen_agent/agent.py")
         self.assertTrue(result.evidence[0]["success"])
-        self.assertNotIn(bad_draft, [text for event, text in events if event == "content"])
         self.assertIn(("thinking", "I should inspect the source before answering."), events)
         self.assertIn(("content", expected_answer), events)
 
@@ -312,27 +310,19 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.evidence[0]["content"], "self.history = []\nself.history.append(messages)\nself.history.pop(0)")
         self.assertEqual(result.claim_evaluations[0]["status"], "insufficient_evidence")
 
-    async def test_search_locator_is_followed_by_read_before_workspace_answer(self):
+    async def test_workspace_request_can_answer_after_search_without_read(self):
         ollama = FakeOllama([
             response(tool_calls=[tool_call("search_files", {"query": "self.history"})]),
-            response("I found the reference and can answer now."),
-            response(tool_calls=[tool_call("read_file", {
-                "path": "qwen_agent/agent.py", "start_line": 88, "end_line": 94,
-            })]),
-            response("The method appends each turn to history."),
+            response("The search match suggests history is updated by appending each turn."),
         ])
         agent = Agent(settings(), WorkspaceFakeDispatcher(), ollama)
 
         result = await agent.ask("Where is self.history updated in agent.py?")
 
-        self.assertEqual([name for name, _ in agent.dispatcher.calls], ["search_files", "read_file"])
+        self.assertEqual([name for name, _ in agent.dispatcher.calls], ["search_files"])
         self.assertEqual(result.evidence[0]["matches"][0]["text"], "self.history.append(messages)")
-        self.assertTrue(result.evidence[1]["content"])
-        retry_messages = ollama.calls[2]["messages"]
-        self.assertTrue(any(
-            "search_files returned candidate locations" in message.get("content", "")
-            for message in retry_messages
-        ))
+        self.assertEqual(result.claim_evaluations, [])
+        self.assertIn("search match suggests", result.answer)
 
     async def test_large_tool_response_is_truncated_as_valid_json(self):
         agent = Agent(replace(settings(), max_tool_result_chars=500), FakeDispatcher(), FakeOllama([]))
@@ -410,6 +400,22 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["constraints"], ["Do not add dependencies."])
         self.assertFalse(any("Persistent Task State" in str(message) for turn in agent.history for message in turn))
 
+    async def test_invalid_task_state_stops_turn_with_retry_response(self):
+        ollama = FakeOllama([response("This generation response must not be used.")], task_updates=["not valid JSON"])
+        agent = Agent(settings(), FakeDispatcher(), ollama)
+        events = []
+
+        result = await agent.ask("Build a parser.", on_event=lambda event, text: events.append((event, text)))
+
+        self.assertEqual(
+            result.answer,
+            "I couldn't update the conversation state because an error occurred. Please try again.",
+        )
+        self.assertIsNone(agent.task_state_manager.state)
+        self.assertEqual(ollama.calls, [])
+        self.assertIn(("content", result.answer), events)
+        self.assertEqual(result.trace.events[-1].data["status"], "error")
+
     async def test_follow_up_preserves_objective_and_updates_subtask(self):
         ollama = FakeOllama([response("Starting."), response("Validation added.")], task_updates=[
             {"decision": "start", "objective_update": "Build a parser.", "current_subtask": "Build a parser.", "constraints": [], "confidence": 0.95},
@@ -437,8 +443,10 @@ class ToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         await agent.ask("Add input validation.")
         await agent.ask("You can add dependencies now.")
 
+        preserved_state = self.task_state_from_call(ollama.calls[1])
+        self.assertEqual(preserved_state["constraints"], [constraint])
         state = self.task_state_from_call(ollama.calls[-1])
-        self.assertEqual(state["constraints"], [constraint])
+        self.assertEqual(state["constraints"], [])
         self.assertEqual(agent.task_state_manager.state.constraints, [])
         self.assertNotIn("status", state)
         self.assertEqual(
